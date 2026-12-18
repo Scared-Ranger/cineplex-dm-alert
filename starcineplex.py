@@ -2,15 +2,27 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import gzip
 import json
+import logging
 import re
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
+import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE_URL = "https://starcineplex.com"
+API_BASE_URL = "https://api.kichole.com"
 DHAKA_TZ = timezone(timedelta(hours=6))
 
 NEXT_F_STRING_RE = re.compile(r'self\.__next_f\.push\(\[1,("(?:[^"\\]|\\.)*")\]\)')
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
+
+log = logging.getLogger("telibot")
 
 
 @dataclass(frozen=True)
@@ -57,22 +69,44 @@ class ShowInfo:
         return dt.strftime("%I:%M %p")
 
 
-def fetch_branch_html(branch_slug: str, timeout: int = 20) -> str:
-    url = f"{BASE_URL}/branches/{branch_slug}"
-    req = urllib.request.Request(
+def _http_get_bytes(url: str, headers: Dict[str, str], timeout: int = 20) -> bytes:
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+        encoding = (resp.headers.get("Content-Encoding") or "").strip().lower()
+        if encoding == "gzip":
+            raw = gzip.decompress(raw)
+        return raw
+
+
+def _fetch_json(url: str, timeout: int = 20) -> Any:
+    raw = _http_get_bytes(
         url,
         headers={
-            "User-Agent": (
-                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+            "Origin": BASE_URL,
+            "Referer": f"{BASE_URL}/",
+        },
+        timeout=timeout,
+    )
+    return json.loads(raw.decode("utf-8"))
+
+
+def fetch_branch_html(branch_slug: str, timeout: int = 20) -> str:
+    url = f"{BASE_URL}/branches/{urllib.parse.quote(branch_slug)}"
+    raw = _http_get_bytes(
+        url,
+        headers={
+            "User-Agent": USER_AGENT,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip",
         },
+        timeout=timeout,
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+    return raw.decode("utf-8", errors="replace")
 
 
 def _extract_initial_payload(html_text: str) -> dict:
@@ -102,21 +136,24 @@ def _pick_localized(obj: Optional[dict], fallback: str = "") -> str:
     return (obj.get("en") or obj.get("bn") or fallback).strip()
 
 
-def parse_branch_shows(html_text: str) -> List[ShowInfo]:
-    initial = _extract_initial_payload(html_text)
-    venue = initial.get("venue") or {}
+def _build_shows(
+    venue: dict,
+    halls: List[dict],
+    movies: List[dict],
+    raw_shows: List[dict],
+) -> List[ShowInfo]:
     venue_name = _pick_localized(venue.get("name"), "Star Cineplex")
     venue_address = _pick_localized(venue.get("address"), "")
 
     halls_by_id: Dict[str, dict] = {
-        h["id"]: h for h in (initial.get("halls") or []) if isinstance(h, dict) and h.get("id")
+        h["id"]: h for h in halls if isinstance(h, dict) and h.get("id")
     }
     movies_by_id: Dict[str, dict] = {
-        m["id"]: m for m in (initial.get("movies") or []) if isinstance(m, dict) and m.get("id")
+        m["id"]: m for m in movies if isinstance(m, dict) and m.get("id")
     }
 
     shows: List[ShowInfo] = []
-    for raw in initial.get("shows") or []:
+    for raw in raw_shows:
         if not isinstance(raw, dict):
             continue
         show_id = raw.get("id")
@@ -153,6 +190,67 @@ def parse_branch_shows(html_text: str) -> List[ShowInfo]:
 
     shows.sort(key=lambda s: (s.date, s.time, s.hall_name, s.movie_title))
     return shows
+
+
+def parse_branch_shows(html_text: str) -> List[ShowInfo]:
+    initial = _extract_initial_payload(html_text)
+    return _build_shows(
+        venue=initial.get("venue") or {},
+        halls=initial.get("halls") or [],
+        movies=initial.get("movies") or [],
+        raw_shows=initial.get("shows") or [],
+    )
+
+
+def fetch_shows_from_api(
+    branch_slug: str,
+    now: Optional[datetime] = None,
+    timeout: int = 20,
+) -> List[ShowInfo]:
+    venue = _fetch_json(
+        f"{API_BASE_URL}/catalog/api/venues/{urllib.parse.quote(branch_slug)}",
+        timeout=timeout,
+    )
+    if not isinstance(venue, dict) or not venue.get("id"):
+        raise ValueError(f"Unexpected venue API response for slug={branch_slug!r}")
+
+    venue_id = venue["id"]
+    org_id = venue.get("ownerOrgId") or venue.get("orgId") or ""
+
+    halls = _fetch_json(
+        f"{API_BASE_URL}/catalog/api/halls?venueId={urllib.parse.quote(venue_id)}",
+        timeout=timeout,
+    )
+    movies_url = f"{API_BASE_URL}/catalog/api/movies"
+    if org_id:
+        movies_url += f"?orgId={urllib.parse.quote(org_id)}"
+    movies = _fetch_json(movies_url, timeout=timeout)
+
+    raw_shows = _fetch_json(
+        f"{API_BASE_URL}/inventory/api/shows?venueId={urllib.parse.quote(venue_id)}&status=Selling",
+        timeout=timeout,
+    )
+    if not isinstance(halls, list) or not isinstance(movies, list) or not isinstance(raw_shows, list):
+        raise ValueError("Unexpected list schema from Star Cineplex API.")
+
+    today_str = (now or datetime.now(DHAKA_TZ)).strftime("%Y-%m-%d")
+    upcoming_shows = [
+        s for s in raw_shows if isinstance(s, dict) and (s.get("date") or "") >= today_str
+    ]
+    return _build_shows(venue=venue, halls=halls, movies=movies, raw_shows=upcoming_shows)
+
+
+def fetch_branch_shows(
+    branch_slug: str,
+    now: Optional[datetime] = None,
+    timeout: int = 20,
+) -> List[ShowInfo]:
+    try:
+        return fetch_shows_from_api(branch_slug, now=now, timeout=timeout)
+    except (urllib.error.URLError, urllib.error.HTTPError, ValueError, json.JSONDecodeError) as exc:
+        log.warning("Direct API fetch failed (%s); falling back to webpage HTML...", exc)
+        html_text = fetch_branch_html(branch_slug, timeout=timeout)
+        return parse_branch_shows(html_text)
 
 
 def filter_shows(

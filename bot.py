@@ -15,9 +15,8 @@ from typing import Dict, List, Tuple
 from starcineplex import (
     DHAKA_TZ,
     ShowInfo,
-    fetch_branch_html,
+    fetch_branch_shows,
     filter_shows,
-    parse_branch_shows,
 )
 from telegram_client import (
     TelegramError,
@@ -182,8 +181,7 @@ def run_get_chat_id(token: str) -> int:
 
 def check_once(cfg: dict, dry_run: bool = False) -> None:
     now = datetime.now(DHAKA_TZ)
-    html_text = fetch_branch_html(cfg["branch_slug"])
-    all_shows = parse_branch_shows(html_text)
+    all_shows = fetch_branch_shows(cfg["branch_slug"], now=now)
 
     # All shows matching hall & movie (even if 0 seats) so we can detect sold-out -> reopened
     matching_shows = filter_shows(
