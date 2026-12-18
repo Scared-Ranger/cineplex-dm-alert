@@ -1,0 +1,70 @@
+name: Check Star Cineplex Tickets
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: star-cineplex-ticket-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore state from bot-state branch
+        run: |
+          if git ls-remote --exit-code --heads origin bot-state >/dev/null 2>&1; then
+            git fetch origin bot-state --depth=1
+            git show origin/bot-state:state.json > state.json || true
+          fi
+          if [ -f state.json ]; then
+            cp state.json /tmp/state.prev.json
+          fi
+
+      - name: Run ticket check
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BRANCH_SLUG: sony-square
+          HALL_NAME: Hall 1
+          MOVIE_FILTER: ""
+          NOTIFY_ON_FIRST_RUN: "true"
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "ERROR: Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          python3 bot.py --once
+
+      - name: Save state to bot-state branch
+        if: success()
+        run: |
+          if [ ! -f state.json ]; then
+            exit 0
+          fi
+          if [ -f /tmp/state.prev.json ] && cmp -s state.json /tmp/state.prev.json; then
+            echo "State unchanged; skipping push."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp state.json /tmp/state.new.json
+          git checkout --orphan bot-state-tmp
+          git rm -rf . >/dev/null 2>&1 || true
+          cp /tmp/state.new.json state.json
+          git add -f state.json
+          git commit -m "Update ticket state [skip ci]"
+          git push -f origin bot-state-tmp:bot-state
