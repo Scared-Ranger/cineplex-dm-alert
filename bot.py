@@ -565,6 +565,41 @@ def run_get_chat_id(token: str) -> int:
             return 0
 
 
+def poll_commands_once(
+    cfg: dict,
+    sync_client: Optional[StateSyncClient],
+    bookable_shows: List[ShowInfo],
+) -> None:
+    """Fast-poll Telegram commands between Star Cineplex checks."""
+    now = datetime.now(DHAKA_TZ)
+    state = load_state()
+    notified: Dict[str, dict] = state["notified"]
+    subscribers: Dict[str, dict] = state["subscribers"]
+    last_update_id: Optional[int] = state["last_update_id"]
+    mac_hb: Optional[str] = state["mac_heartbeat_at"]
+
+    prev_subs = json.dumps(subscribers, sort_keys=True)
+    prev_uid = last_update_id
+
+    _ensure_admin_subscriber(subscribers, cfg["chat_id"], now)
+    new_uid = process_telegram_updates(cfg, subscribers, last_update_id, bookable_shows, now)
+
+    subs_changed = json.dumps(subscribers, sort_keys=True) != prev_subs
+    uid_changed = new_uid != prev_uid
+    if not subs_changed and not uid_changed:
+        return
+
+    payload = save_state(
+        notified,
+        subscribers=subscribers,
+        last_update_id=new_uid,
+        mac_heartbeat_at=mac_hb,
+        now=now,
+    )
+    if sync_client and subs_changed:
+        sync_client.push_state(payload)
+
+
 def check_once(
     cfg: dict,
     dry_run: bool = False,
@@ -572,6 +607,7 @@ def check_once(
     pull_remote: bool = False,
     force_push: bool = False,
     send_heartbeat: bool = True,
+    bookable_cache: Optional[Dict[str, List[ShowInfo]]] = None,
 ) -> Tuple[bool, bool]:
     """Run one ticket check cycle. Returns `(pulled_ok, pushed_ok)`."""
     now = datetime.now(DHAKA_TZ)
@@ -623,6 +659,8 @@ def check_once(
         now=now,
     )
     bookable_shows = [s for s in matching_shows if s.is_bookable(now=now)]
+    if bookable_cache is not None:
+        bookable_cache["shows"] = bookable_shows
 
     if dry_run:
         groups = group_shows(bookable_shows)
@@ -803,6 +841,7 @@ def main() -> int:
     last_wall_ts = 0.0
     last_push_wall_ts = 0.0
     pending_pull = bool(sync_client)
+    bookable_cache: Dict[str, List[ShowInfo]] = {"shows": []}
 
     while not stop_requested:
         now_wall = time.time()
@@ -824,6 +863,7 @@ def main() -> int:
                 sync_client=sync_client,
                 pull_remote=pending_pull,
                 force_push=need_heartbeat_push,
+                bookable_cache=bookable_cache,
             )
             if pulled_ok:
                 pending_pull = False
@@ -834,9 +874,16 @@ def main() -> int:
 
         last_wall_ts = time.time()
 
-        # Sleep in 1s chunks so SIGTERM/SIGINT exits promptly
+        # Sleep in 1s chunks for prompt shutdown, and fast-poll Telegram commands every 3s
         deadline = time.monotonic() + cfg["poll_interval"]
+        last_cmd_poll = time.monotonic()
         while not stop_requested and time.monotonic() < deadline:
+            if (time.monotonic() - last_cmd_poll) >= 3.0:
+                last_cmd_poll = time.monotonic()
+                try:
+                    poll_commands_once(cfg, sync_client, bookable_cache["shows"])
+                except Exception as exc:
+                    log.warning("Fast command poll error: %s", exc)
             time.sleep(min(1.0, max(0.1, deadline - time.monotonic())))
 
     if sync_client:
