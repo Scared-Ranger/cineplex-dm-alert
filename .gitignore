@@ -1,6 +1,9 @@
 .env
 state.json
 state.json.tmp
+.deploy_key
+.deploy_key.pub
+.state_git/
 __pycache__/
 *.pyc
 *.log

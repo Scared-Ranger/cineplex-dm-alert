@@ -8,9 +8,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import signal
 import sys
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from starcineplex import (
     DHAKA_TZ,
@@ -18,6 +19,7 @@ from starcineplex import (
     fetch_branch_shows,
     filter_shows,
 )
+from state_sync import StateSyncClient
 from telegram_client import (
     TelegramError,
     format_show_group_html,
@@ -30,6 +32,8 @@ from telegram_client import (
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 STATE_PATH = BASE_DIR / "state.json"
+STATE_REPO_DIR = BASE_DIR / ".state_git"
+DEPLOY_KEY_PATH = BASE_DIR / ".deploy_key"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -77,36 +81,55 @@ def upsert_env_var(key: str, value: str, env_path: Path = ENV_PATH) -> None:
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
 
-def load_state(state_path: Path = STATE_PATH) -> Tuple[Dict[str, dict], bool]:
+def load_state(state_path: Path = STATE_PATH) -> Tuple[Dict[str, dict], Optional[str], bool]:
     if not state_path.exists():
-        return {}, True
+        return {}, None, True
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         notified = data.get("notified")
+        hb = data.get("mac_heartbeat_at")
         if isinstance(notified, dict):
-            return notified, False
+            return notified, hb if isinstance(hb, str) else None, False
     except (OSError, json.JSONDecodeError) as exc:
         log.warning("Could not read state.json (%s); starting fresh.", exc)
-    return {}, True
+    return {}, None, True
 
 
-def save_state(notified: Dict[str, dict], state_path: Path = STATE_PATH) -> None:
-    cutoff_date = (datetime.now(DHAKA_TZ) - timedelta(days=1)).strftime("%Y-%m-%d")
+def serialize_state(
+    notified: Dict[str, dict],
+    mac_heartbeat_at: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    current = now or datetime.now(DHAKA_TZ)
+    cutoff_date = (current - timedelta(days=1)).strftime("%Y-%m-%d")
     pruned = {
         sid: meta
         for sid, meta in notified.items()
         if (meta.get("date") or "9999-99-99") >= cutoff_date
     }
-    payload = json.dumps({"notified": pruned}, indent=2, sort_keys=True) + "\n"
+    doc: Dict[str, object] = {"notified": pruned}
+    if mac_heartbeat_at:
+        doc["mac_heartbeat_at"] = mac_heartbeat_at
+    return json.dumps(doc, indent=2, sort_keys=True) + "\n"
+
+
+def save_state(
+    notified: Dict[str, dict],
+    state_path: Path = STATE_PATH,
+    mac_heartbeat_at: Optional[str] = None,
+    now: Optional[datetime] = None,
+) -> str:
+    payload = serialize_state(notified, mac_heartbeat_at=mac_heartbeat_at, now=now)
     if state_path.exists():
         try:
             if state_path.read_text(encoding="utf-8") == payload:
-                return
+                return payload
         except OSError:
             pass
     tmp_path = state_path.with_suffix(".json.tmp")
     tmp_path.write_text(payload, encoding="utf-8")
     os.replace(tmp_path, state_path)
+    return payload
 
 
 def group_shows(shows: List[ShowInfo]) -> List[List[ShowInfo]]:
@@ -128,7 +151,39 @@ def get_config() -> dict:
         "poll_interval": max(15, int(os.environ.get("POLL_INTERVAL_SECONDS", "60"))),
         "notify_on_first_run": os.environ.get("NOTIFY_ON_FIRST_RUN", "true").strip().lower()
         in ("1", "true", "yes", "on"),
+        "state_remote_url": os.environ.get("STATE_REMOTE_URL", "").strip(),
+        "heartbeat_push_interval": max(60, int(os.environ.get("HEARTBEAT_PUSH_INTERVAL_SECONDS", "120"))),
+        "mac_heartbeat_ttl": max(60, int(os.environ.get("MAC_HEARTBEAT_TTL_SECONDS", "240"))),
+        "skip_if_mac_active": os.environ.get("SKIP_IF_MAC_ACTIVE", "false").strip().lower()
+        in ("1", "true", "yes", "on"),
+        "is_github_actions": os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true",
     }
+
+
+def _is_mac_heartbeat_fresh(mac_heartbeat_at: Optional[str], ttl_seconds: int, now: datetime) -> Optional[int]:
+    if not mac_heartbeat_at:
+        return None
+    try:
+        hb_dt = datetime.fromisoformat(mac_heartbeat_at)
+        if hb_dt.tzinfo is None:
+            hb_dt = hb_dt.replace(tzinfo=DHAKA_TZ)
+        age = int((now - hb_dt).total_seconds())
+        if -60 <= age <= ttl_seconds:
+            return max(0, age)
+    except ValueError:
+        return None
+    return None
+
+
+def _build_sync_client(cfg: dict) -> Optional[StateSyncClient]:
+    if cfg["is_github_actions"] or not cfg["state_remote_url"]:
+        return None
+    key_path = DEPLOY_KEY_PATH if DEPLOY_KEY_PATH.exists() else None
+    return StateSyncClient(
+        repo_dir=STATE_REPO_DIR,
+        remote_url=cfg["state_remote_url"],
+        deploy_key_path=key_path,
+    )
 
 
 def run_get_chat_id(token: str) -> int:
@@ -179,8 +234,44 @@ def run_get_chat_id(token: str) -> int:
             return 0
 
 
-def check_once(cfg: dict, dry_run: bool = False) -> None:
+def check_once(
+    cfg: dict,
+    dry_run: bool = False,
+    sync_client: Optional[StateSyncClient] = None,
+    pull_remote: bool = False,
+    force_push: bool = False,
+    send_heartbeat: bool = True,
+) -> Tuple[bool, bool]:
+    """Run one ticket check cycle. Returns `(pulled_ok, pushed_ok)`."""
     now = datetime.now(DHAKA_TZ)
+
+    if not dry_run and cfg["skip_if_mac_active"]:
+        _, mac_hb, _ = load_state()
+        age = _is_mac_heartbeat_fresh(mac_hb, cfg["mac_heartbeat_ttl"], now)
+        if age is not None:
+            log.info("Mac monitor is active (heartbeat %ds ago); skipping cloud check.", age)
+            return True, False
+
+    pulled_ok = not (not dry_run and sync_client and pull_remote)
+    if not dry_run and sync_client and pull_remote:
+        try:
+            remote = sync_client.pull_state()
+            pulled_ok = True
+        except Exception as exc:
+            # Retry once after a short delay (e.g. Wi-Fi reconnecting after Mac wake)
+            log.warning("Remote state pull failed (%s); retrying in 5s...", exc)
+            time.sleep(5)
+            try:
+                remote = sync_client.pull_state()
+                pulled_ok = True
+            except Exception as retry_exc:
+                log.warning("Remote state pull retry failed (%s); using local state for now.", retry_exc)
+                remote = None
+        if remote is not None:
+            remote_notified, remote_hb = remote
+            save_state(remote_notified, mac_heartbeat_at=remote_hb, now=now)
+            log.info("Synced %d show(s) from GitHub bot-state branch.", len(remote_notified))
+
     all_shows = fetch_branch_shows(cfg["branch_slug"], now=now)
 
     # All shows matching hall & movie (even if 0 seats) so we can detect sold-out -> reopened
@@ -201,13 +292,17 @@ def check_once(cfg: dict, dry_run: bool = False) -> None:
         )
         if not groups:
             print("No bookable shows currently match your filter.")
-            return
+            return pulled_ok, False
         for idx, grp in enumerate(groups, start=1):
             print(f"\n--- Preview Message #{idx} (Poster: {grp[0].poster_url}) ---")
             print(format_show_group_html(grp))
-        return
+        return pulled_ok, False
 
-    notified, is_first_run = load_state()
+    notified, _, is_first_run = load_state()
+    prev_notified_snapshot = json.dumps(notified, sort_keys=True)
+    heartbeat_value = (
+        now.isoformat() if (send_heartbeat and not cfg["is_github_actions"]) else None
+    )
 
     # Clear sold-out shows from notified map so if seats reopen later, we notify again
     for s in matching_shows:
@@ -225,14 +320,15 @@ def check_once(cfg: dict, dry_run: bool = False) -> None:
                 "time": s.time,
                 "notified_at": now.isoformat(),
             }
-        save_state(notified)
+        payload = save_state(notified, mac_heartbeat_at=heartbeat_value, now=now)
         log.info(
             "First run baseline saved (%d active shows in %s / %s). Watching for new releases...",
             len(bookable_shows),
             cfg["branch_slug"],
             cfg["hall_name"] or "ALL",
         )
-        return
+        pushed_ok = bool(sync_client and sync_client.push_state(payload))
+        return pulled_ok, pushed_ok
 
     if not new_shows:
         log.info(
@@ -241,32 +337,35 @@ def check_once(cfg: dict, dry_run: bool = False) -> None:
             cfg["hall_name"] or "ALL",
             len(bookable_shows),
         )
-        save_state(notified)
-        return
+    else:
+        groups = group_shows(new_shows)
+        for grp in groups:
+            try:
+                notify_show_group(cfg["token"], cfg["chat_id"], grp)
+            except TelegramError as exc:
+                log.error("Failed to send Telegram alert: %s", exc)
+                continue
 
-    groups = group_shows(new_shows)
-    for grp in groups:
-        try:
-            notify_show_group(cfg["token"], cfg["chat_id"], grp)
-        except TelegramError as exc:
-            log.error("Failed to send Telegram alert: %s", exc)
-            continue
+            for s in grp:
+                notified[s.show_id] = {
+                    "movie": s.movie_title,
+                    "date": s.date,
+                    "time": s.time,
+                    "notified_at": now.isoformat(),
+                }
+            log.info(
+                "Sent alert: %s | %s | %d showtime(s)",
+                grp[0].movie_title,
+                grp[0].date,
+                len(grp),
+            )
 
-        for s in grp:
-            notified[s.show_id] = {
-                "movie": s.movie_title,
-                "date": s.date,
-                "time": s.time,
-                "notified_at": now.isoformat(),
-            }
-        log.info(
-            "Sent alert: %s | %s | %d showtime(s)",
-            grp[0].movie_title,
-            grp[0].date,
-            len(grp),
-        )
+    notified_changed = json.dumps(notified, sort_keys=True) != prev_notified_snapshot
+    payload = save_state(notified, mac_heartbeat_at=heartbeat_value, now=now)
 
-    save_state(notified)
+    if sync_client and (notified_changed or force_push):
+        return pulled_ok, sync_client.push_state(payload)
+    return pulled_ok, False
 
 
 def main() -> int:
@@ -293,34 +392,85 @@ def main() -> int:
         )
         return 1
 
+    sync_client = _build_sync_client(cfg)
+
     if args.once:
-        check_once(cfg, dry_run=False)
+        check_once(
+            cfg,
+            dry_run=False,
+            sync_client=sync_client,
+            pull_remote=True,
+            force_push=True,
+            send_heartbeat=False,
+        )
         return 0
 
+    stop_requested = False
+
+    def _handle_stop(signum: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+        log.info("Received signal %s; shutting down cleanly...", signum)
+
+    signal.signal(signal.SIGTERM, _handle_stop)
+    signal.signal(signal.SIGINT, _handle_stop)
+
     log.info(
-        "Starting monitor: branch=%s, hall=%s, movie=%s, interval=%ss",
+        "Starting monitor: branch=%s, hall=%s, movie=%s, interval=%ss, cloud_sync=%s",
         cfg["branch_slug"],
         cfg["hall_name"] or "ALL",
         cfg["movie_filter"] or "ALL",
         cfg["poll_interval"],
+        "enabled" if sync_client else "disabled",
     )
-    while True:
+
+    last_wall_ts = 0.0
+    last_push_wall_ts = 0.0
+    pending_pull = bool(sync_client)
+
+    while not stop_requested:
+        now_wall = time.time()
+        woke_from_sleep = last_wall_ts > 0 and (now_wall - last_wall_ts) > (cfg["poll_interval"] * 2)
+        if woke_from_sleep:
+            log.info("Detected sleep/resume gap; syncing latest state from GitHub before checking...")
+            pending_pull = bool(sync_client)
+
+        need_heartbeat_push = (
+            woke_from_sleep
+            or last_push_wall_ts == 0.0
+            or (now_wall - last_push_wall_ts) >= cfg["heartbeat_push_interval"]
+        )
+
         try:
-            check_once(cfg, dry_run=False)
-        except KeyboardInterrupt:
-            raise
+            pulled_ok, pushed_ok = check_once(
+                cfg,
+                dry_run=False,
+                sync_client=sync_client,
+                pull_remote=pending_pull,
+                force_push=need_heartbeat_push,
+            )
+            if pulled_ok:
+                pending_pull = False
+            if pushed_ok:
+                last_push_wall_ts = time.time()
         except Exception as exc:
             log.exception("Check cycle failed: %s", exc)
-        try:
-            time.sleep(cfg["poll_interval"])
-        except KeyboardInterrupt:
-            log.info("Stopped by user.")
-            return 0
+
+        last_wall_ts = time.time()
+
+        # Sleep in 1s chunks so SIGTERM/SIGINT exits promptly
+        deadline = time.monotonic() + cfg["poll_interval"]
+        while not stop_requested and time.monotonic() < deadline:
+            time.sleep(min(1.0, max(0.1, deadline - time.monotonic())))
+
+    if sync_client:
+        notified, _, _ = load_state()
+        payload = save_state(notified, mac_heartbeat_at=None)
+        sync_client.push_state(payload)
+        log.info("Cleared Mac heartbeat on GitHub bot-state so cloud monitor takes over.")
+
+    return 0
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except KeyboardInterrupt:
-        print("\nStopped.")
-        sys.exit(0)
+    sys.exit(main())

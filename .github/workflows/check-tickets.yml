@@ -42,6 +42,8 @@ jobs:
           HALL_NAME: Hall 1
           MOVIE_FILTER: ""
           NOTIFY_ON_FIRST_RUN: "true"
+          SKIP_IF_MAC_ACTIVE: ${{ github.event_name == 'schedule' && 'true' || 'false' }}
+          MAC_HEARTBEAT_TTL_SECONDS: "240"
         run: |
           if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
             echo "ERROR: Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Repo Settings -> Secrets and variables -> Actions."

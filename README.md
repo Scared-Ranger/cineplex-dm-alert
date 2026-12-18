@@ -74,3 +74,9 @@ You can run this bot 24/7 for **free** (even when your Mac is turned off) using 
 - `MOVIE_FILTER`: Optional partial movie title filter (leave blank to watch all movies in that hall)
 - `POLL_INTERVAL_SECONDS`: Poll interval in seconds (default: `60`, min: `15`)
 - `NOTIFY_ON_FIRST_RUN`: `true` sends currently open shows on first run; `false` only notifies when new shows/tickets appear
+- `STATE_REMOTE_URL`: Optional Git SSH remote URL (`git@github.com:<USER>/<REPO>.git`) so the local Mac daemon syncs `state.json` and pushes a heartbeat to `bot-state`, automatically pausing GitHub Actions while your Mac is awake and letting GitHub Actions take over when your Mac sleeps or turns off.
+- `HEARTBEAT_PUSH_INTERVAL_SECONDS`: How often (seconds) the Mac daemon pushes a heartbeat to `bot-state` (default: `120`).
+
+## 6. Auto-Run on Mac (`LaunchAgent`) + Auto-Handoff with GitHub Actions
+
+Install the macOS LaunchAgent (`~/Library/LaunchAgents/com.telibot.starcineplex.plist`) so `bot.py` runs every 60s automatically whenever your Mac is awake, and automatically hands off to GitHub Actions whenever your Mac sleeps or shuts down.
