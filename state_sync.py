@@ -5,7 +5,7 @@ import logging
 import os
 from pathlib import Path
 import subprocess
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional
 
 log = logging.getLogger("telibot")
 
@@ -75,10 +75,10 @@ class StateSyncClient:
             if existing != self.remote_url:
                 self._run_git(["remote", "set-url", "origin", self.remote_url])
 
-    def pull_state(self) -> Optional[Tuple[Dict[str, dict], Optional[str]]]:
+    def pull_state(self) -> Optional[Dict[str, Any]]:
         """Fetch latest `state.json` from `origin/<branch>`.
 
-        Returns `(notified, mac_heartbeat_at)` if the branch exists, `None` if the remote
+        Returns the parsed JSON dictionary if the branch exists, `None` if the remote
         branch does not exist yet, or raises on network/auth failure.
         """
         self.ensure_repo()
@@ -92,11 +92,7 @@ class StateSyncClient:
 
         raw = self._run_git(["show", "FETCH_HEAD:state.json"])
         data = json.loads(raw)
-        notified = data.get("notified")
-        if not isinstance(notified, dict):
-            notified = {}
-        hb = data.get("mac_heartbeat_at")
-        return notified, hb if isinstance(hb, str) else None
+        return data if isinstance(data, dict) else {}
 
     def push_state(self, payload_text: str) -> bool:
         """Push `payload_text` as `state.json` in a single root commit on `origin/<branch>`."""

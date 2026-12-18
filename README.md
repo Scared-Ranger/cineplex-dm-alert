@@ -80,3 +80,13 @@ You can run this bot 24/7 for **free** (even when your Mac is turned off) using 
 ## 6. Auto-Run on Mac (`LaunchAgent`) + Auto-Handoff with GitHub Actions
 
 Install the macOS LaunchAgent (`~/Library/LaunchAgents/com.telibot.starcineplex.plist`) so `bot.py` runs every 60s automatically whenever your Mac is awake, and automatically hands off to GitHub Actions whenever your Mac sleeps or shuts down.
+
+## 7. Multi-User Alerts & Bot Commands
+
+Share `@sony_hall1_ticket_bot` with friends (either via Telegram's invite/add user flow or by having them press **Start** `/start`), or add the bot to a Telegram group/channel. Subscribers are synced in `bot-state` across both your Mac and GitHub Actions.
+
+- `/start` — Subscribe to ticket alerts and receive currently open showtimes
+- `/status` — Check currently bookable showtimes immediately
+- `/stop` — Unsubscribe from alerts
+- `/subscribers` *(owner only)* — List all active subscribers
+- `/remove <chat_id>` *(owner only)* — Remove a subscriber
