@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: cineplex-ticket-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python3 -u bot.py
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_CHAT_ID
+        sync: false
+      - key: BRANCH_SLUG
+        value: sony-square
+      - key: HALL_NAME
+        value: Hall 1
+      - key: MOVIE_FILTER
+        value: ""
+      - key: POLL_INTERVAL_SECONDS
+        value: "60"
+      - key: NOTIFY_ON_FIRST_RUN
+        value: "true"
+      - key: STATE_REMOTE_URL
+        value: git@github.com:Scared-Ranger/cineplex-dm-alert.git
+      - key: DEPLOY_KEY_B64
+        sync: false

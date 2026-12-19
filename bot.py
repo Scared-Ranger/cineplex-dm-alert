@@ -2,15 +2,18 @@
 """Star Cineplex ticket availability monitor & multi-subscriber Telegram notifier."""
 
 import argparse
+import base64
 from collections import defaultdict
 from datetime import datetime, timedelta
 import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import os
 from pathlib import Path
 import signal
 import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -189,6 +192,8 @@ def get_config() -> dict:
         "skip_if_mac_active": os.environ.get("SKIP_IF_MAC_ACTIVE", "false").strip().lower()
         in ("1", "true", "yes", "on"),
         "is_github_actions": os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true",
+        "port": int(os.environ["PORT"]) if os.environ.get("PORT", "").strip().isdigit() else None,
+        "deploy_key_b64": os.environ.get("DEPLOY_KEY_B64", "").strip(),
     }
 
 
@@ -210,12 +215,68 @@ def _is_mac_heartbeat_fresh(mac_heartbeat_at: Optional[str], ttl_seconds: int, n
 def _build_sync_client(cfg: dict) -> Optional[StateSyncClient]:
     if cfg["is_github_actions"] or not cfg["state_remote_url"]:
         return None
+    if not DEPLOY_KEY_PATH.exists() and cfg.get("deploy_key_b64"):
+        try:
+            key_bytes = base64.b64decode(cfg["deploy_key_b64"])
+            DEPLOY_KEY_PATH.write_bytes(key_bytes)
+            os.chmod(DEPLOY_KEY_PATH, 0o600)
+        except Exception as exc:
+            log.warning("Could not decode DEPLOY_KEY_B64: %s", exc)
     key_path = DEPLOY_KEY_PATH if DEPLOY_KEY_PATH.exists() else None
     return StateSyncClient(
         repo_dir=STATE_REPO_DIR,
         remote_url=cfg["state_remote_url"],
         deploy_key_path=key_path,
     )
+
+
+def _start_health_server(
+    port: int,
+    cfg: dict,
+    bookable_cache: Dict[str, List[ShowInfo]],
+) -> ThreadingHTTPServer:
+    """Start a lightweight HTTP health server so Render/cron-job.org can keep the worker awake."""
+
+    class _HealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path.split("?", 1)[0] not in ("/", "/health", "/healthz"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            state = load_state()
+            body = json.dumps(
+                {
+                    "status": "ok",
+                    "branch": cfg["branch_slug"],
+                    "hall": cfg["hall_name"] or "ALL",
+                    "bookable_shows": len(bookable_cache.get("shows") or []),
+                    "subscribers": len(state["subscribers"]),
+                    "timestamp": datetime.now(DHAKA_TZ).isoformat(),
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_HEAD(self) -> None:
+            if self.path.split("?", 1)[0] not in ("/", "/health", "/healthz"):
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, name="health-http", daemon=True)
+    thread.start()
+    log.info("Health HTTP server listening on 0.0.0.0:%d", port)
+    return server
 
 
 def _chat_label(chat: dict) -> str:
@@ -787,6 +848,7 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Print live matching alerts without sending")
     parser.add_argument("--get-chat-id", action="store_true", help="Discover your Telegram chat ID and save to .env")
     parser.add_argument("--once", action="store_true", help="Run a single check and exit")
+    parser.add_argument("--web", action="store_true", help="Run HTTP health server on PORT (default 8080)")
     args = parser.parse_args()
 
     load_env()
@@ -843,6 +905,9 @@ def main() -> int:
     pending_pull = bool(sync_client)
     bookable_cache: Dict[str, List[ShowInfo]] = {"shows": []}
 
+    web_port = cfg["port"] if cfg["port"] is not None else (8080 if args.web else None)
+    health_server = _start_health_server(web_port, cfg, bookable_cache) if web_port else None
+
     while not stop_requested:
         now_wall = time.time()
         woke_from_sleep = last_wall_ts > 0 and (now_wall - last_wall_ts) > (cfg["poll_interval"] * 2)
@@ -885,6 +950,10 @@ def main() -> int:
                 except Exception as exc:
                     log.warning("Fast command poll error: %s", exc)
             time.sleep(min(1.0, max(0.1, deadline - time.monotonic())))
+
+    if health_server:
+        health_server.shutdown()
+        health_server.server_close()
 
     if sync_client:
         state = load_state()
