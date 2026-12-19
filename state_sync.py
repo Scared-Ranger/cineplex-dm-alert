@@ -4,9 +4,11 @@ import json
 import logging
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from typing import Any, Dict, Optional
 
+GIT_BIN = shutil.which("git") or "/usr/bin/git"
 log = logging.getLogger("telibot")
 
 
@@ -43,7 +45,7 @@ class StateSyncClient:
 
     def _run_git(self, args: list, input_text: Optional[str] = None) -> str:
         proc = subprocess.run(
-            ["/usr/bin/git", "-C", str(self.repo_dir), *args],
+            [GIT_BIN, "-C", str(self.repo_dir), *args],
             input=input_text,
             capture_output=True,
             text=True,
@@ -61,7 +63,7 @@ class StateSyncClient:
         self.repo_dir.mkdir(parents=True, exist_ok=True)
         if first_init:
             subprocess.run(
-                ["/usr/bin/git", "init", "--bare", str(self.repo_dir)],
+                [GIT_BIN, "init", "--bare", str(self.repo_dir)],
                 check=True,
                 capture_output=True,
                 text=True,
