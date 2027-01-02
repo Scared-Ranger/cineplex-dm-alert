@@ -1,0 +1,89 @@
+{
+  "last_update_id": 653897833,
+  "notified": {
+    "00da7666-622e-4038-8d1a-57f04c23a91b": {
+      "date": "2027-01-04",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2027-01-02T13:00:29.144851+06:00",
+      "time": "15:30"
+    },
+    "431bd35b-d095-4bdb-afab-f54ae7528274": {
+      "date": "2027-01-03",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2027-01-01T17:21:48.360907+06:00",
+      "time": "11:30"
+    },
+    "51bfa8a9-4a99-4de7-9880-df14d0546214": {
+      "date": "2027-01-04",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2027-01-02T13:00:29.144851+06:00",
+      "time": "11:30"
+    },
+    "788bc14a-34ee-4d03-ac7f-819784b602d5": {
+      "date": "2027-01-01",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2026-12-30T21:20:26.367418+06:00",
+      "time": "19:00"
+    },
+    "96305110-a427-460e-b407-37e18af316af": {
+      "date": "2027-01-01",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2026-12-30T21:20:26.367418+06:00",
+      "time": "11:30"
+    },
+    "a716b90e-b9c4-4168-b16f-997ddcb32657": {
+      "date": "2027-01-03",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2027-01-01T17:21:48.360907+06:00",
+      "time": "15:30"
+    },
+    "af5faa5f-cf36-4a85-95a1-05c06a3e3655": {
+      "date": "2027-01-03",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2027-01-01T17:21:48.360907+06:00",
+      "time": "19:00"
+    },
+    "c7fc7b4f-c52d-4087-8704-49bf88f01e64": {
+      "date": "2027-01-01",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2026-12-30T21:20:26.367418+06:00",
+      "time": "15:30"
+    },
+    "df4149e2-33dc-4d50-a783-9784dc67326b": {
+      "date": "2027-01-02",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2026-12-31T03:29:37.759086+06:00",
+      "time": "15:30"
+    },
+    "e2e9c442-318f-41e8-94d6-1be3cfa7e416": {
+      "date": "2027-01-02",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2026-12-31T03:29:37.759086+06:00",
+      "time": "19:00"
+    },
+    "f8a39f8f-f529-4e64-9da6-90330fed0207": {
+      "date": "2027-01-02",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2026-12-31T03:29:37.759086+06:00",
+      "time": "11:30"
+    },
+    "fafaeeef-d166-423a-ae55-b9ad1690c022": {
+      "date": "2027-01-04",
+      "movie": "Avengers: Doomsday",
+      "notified_at": "2027-01-02T13:00:29.144851+06:00",
+      "time": "19:00"
+    }
+  },
+  "subscribers": {
+    "1579242887": {
+      "added_at": "2026-12-18T23:02:22.799438+06:00",
+      "label": "Niloy (@spdy_nil)",
+      "type": "private"
+    },
+    "6580438096": {
+      "added_at": "2026-12-18T23:02:22.799438+06:00",
+      "label": "NOMAN",
+      "type": "private"
+    }
+  }
+}
